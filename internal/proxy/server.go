@@ -22,6 +22,9 @@ type Server struct {
 	// Chrome responses for IntelliJ: remapped ID → IntelliJ original ID
 	ijPending   map[int]int
 	ijPendingMu sync.Mutex
+
+	// Protects concurrent writes to ijConn
+	writeMu sync.Mutex
 }
 
 func NewServer(client *Client, remapper *Remapper, fanout *Fanout) *Server {
@@ -56,6 +59,10 @@ func (s *Server) HandleWS(w http.ResponseWriter, r *http.Request) {
 		s.ijMu.Lock()
 		s.ijConn = nil
 		s.ijMu.Unlock()
+		// Clear pending entries for this session
+		s.ijPendingMu.Lock()
+		s.ijPending = make(map[int]int)
+		s.ijPendingMu.Unlock()
 	}()
 
 	// Read IntelliJ messages and forward to Chrome with ID remapping
@@ -105,7 +112,9 @@ func (s *Server) sendToIntelliJ(msg Message) {
 		return
 	}
 	data, _ := json.Marshal(msg)
+	s.writeMu.Lock()
 	conn.WriteMessage(websocket.TextMessage, data)
+	s.writeMu.Unlock()
 }
 
 func (s *Server) forwardEvents(ch <-chan Message) {
