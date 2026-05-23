@@ -57,19 +57,24 @@ func getSession() (*debugger.Session, error) {
 	if session == nil {
 		return nil, fmt.Errorf("not connected — call debug_connect first")
 	}
+	// Safe: MCP stdio is sequential; concurrent disconnect is not expected.
 	return session, nil
 }
 
 func intArg(req mcp.CallToolRequest, key string, def int) int {
 	if v, ok := req.Params.Arguments[key]; ok {
-		return int(v.(float64))
+		if f, ok := v.(float64); ok {
+			return int(f)
+		}
 	}
 	return def
 }
 
 func strArg(req mcp.CallToolRequest, key string) string {
 	if v, ok := req.Params.Arguments[key]; ok {
-		return v.(string)
+		if s, ok := v.(string); ok {
+			return s
+		}
 	}
 	return ""
 }
@@ -152,14 +157,29 @@ func HandleConnect(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolR
 		return fail(fmt.Errorf("cannot reach Chrome on port %d: %w", port, err))
 	}
 	defer resp.Body.Close()
-	var targets []struct {
+	type chromeTarget struct {
 		Title                string `json:"title"`
 		WebSocketDebuggerUrl string `json:"webSocketDebuggerUrl"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&targets); err != nil || len(targets) == 0 {
+	var targets []chromeTarget
+	if err := json.NewDecoder(resp.Body).Decode(&targets); err != nil {
+		return fail(fmt.Errorf("failed to decode Chrome targets from port %d: %w", port, err))
+	}
+	if len(targets) == 0 {
 		return fail(fmt.Errorf("no debuggable Chrome targets found on port %d", port))
 	}
-	target := targets[0]
+	var target chromeTarget
+	found := false
+	for _, t := range targets {
+		if t.WebSocketDebuggerUrl != "" {
+			target = t
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fail(fmt.Errorf("no targets with a debugger URL found on port %d (found %d targets, none with webSocketDebuggerUrl)", port, len(targets)))
+	}
 
 	sessionMu.Lock()
 	defer sessionMu.Unlock()
