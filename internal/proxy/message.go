@@ -12,13 +12,11 @@ type Message struct {
 	Error  *CDPError       `json:"error,omitempty"`
 }
 
-func (m *Message) IsEvent() bool    { return m.ID == nil && m.Method != "" }
-func (m *Message) IsResponse() bool { return m.ID != nil && m.Method == "" }
-func (m *Message) IsRequest() bool  { return m.ID != nil && m.Method != "" }
-
 type CDPError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
 
-func intPtr(i int) *int { return &i }
+func (m *Message) IsEvent() bool    { return m.ID == nil && m.Method != "" }
+func (m *Message) IsResponse() bool { return m.ID != nil && m.Method == "" }
+func (m *Message) IsRequest() bool  { return m.ID != nil && m.Method != "" }
