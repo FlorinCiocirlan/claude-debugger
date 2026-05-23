@@ -1,8 +1,9 @@
 {
   "mcpServers": {
     "debug-mcp": {
-      "command": "/Users/personal/spaces/claude-debugger/debug-mcp",
-      "args": []
+      "command": "go",
+      "args": ["run", "./cmd/debug-mcp"],
+      "cwd": "/Users/personal/spaces/claude-debugger"
     }
   }
 }

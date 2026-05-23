@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,10 +19,18 @@ func ContextWithTimeout(d time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), d)
 }
 
+type Scope struct {
+	Type   string `json:"type"`
+	Object struct {
+		ObjectID string `json:"objectId"`
+	} `json:"object"`
+}
+
 type CallFrame struct {
-	CallFrameID  string `json:"callFrameId"`
-	FunctionName string `json:"functionName"`
-	URL          string `json:"url"`
+	CallFrameID  string  `json:"callFrameId"`
+	FunctionName string  `json:"functionName"`
+	URL          string  `json:"url"`
+	ScopeChain   []Scope `json:"scopeChain"`
 	Location     struct {
 		ScriptID     string `json:"scriptId"`
 		LineNumber   int    `json:"lineNumber"`
@@ -183,8 +192,8 @@ func (s *Session) currentFrame() (*CallFrame, error) {
 
 // SetBreakpoint sets a breakpoint by file URL pattern and 1-indexed line number.
 func (s *Session) SetBreakpoint(filePattern string, line int) (string, error) {
-	// Escape dots in filename for use as regex
-	escaped := strings.ReplaceAll(filePattern, ".", "\\.")
+	// Escape all regex metacharacters in filename for use as regex
+	escaped := regexp.QuoteMeta(filePattern)
 	result, err := s.send("Debugger.setBreakpointByUrl", map[string]interface{}{
 		"lineNumber": line - 1, // CDP is 0-indexed
 		"urlRegex":   ".*" + escaped + ".*",
@@ -248,34 +257,28 @@ func (s *Session) StepOut() error {
 }
 
 func (s *Session) GetLocals(depth int) (json.RawMessage, error) {
-	frame, err := s.currentFrame()
-	if err != nil {
-		return nil, err
+	s.mu.Lock()
+	if s.paused == nil || len(s.paused.CallFrames) == 0 {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("not paused")
 	}
-	// Evaluate scope variables with depth-limited JSON serialization
-	expr := fmt.Sprintf(`(function() {
-		try {
-			var result = {};
-			// 'this' gives access to local scope in evaluateOnCallFrame
-			var d = %d;
-			function serialize(v, depth) {
-				if (depth === 0) return typeof v;
-				if (v === null || v === undefined) return v;
-				if (typeof v !== 'object' && typeof v !== 'function') return v;
-				if (Array.isArray(v)) return v.slice(0, 10).map(function(x) { return serialize(x, depth-1); });
-				var o = {};
-				var keys = Object.keys(v).slice(0, 20);
-				keys.forEach(function(k) { try { o[k] = serialize(v[k], depth-1); } catch(e) { o[k] = '<error>'; } });
-				return o;
-			}
-			return JSON.stringify(serialize(this, d));
-		} catch(e) { return JSON.stringify({error: e.message}); }
-	})()`, depth)
-	return s.send("Debugger.evaluateOnCallFrame", map[string]interface{}{
-		"callFrameId":   frame.CallFrameID,
-		"expression":    expr,
-		"returnByValue": true,
-	})
+	frame := s.paused.CallFrames[0]
+	s.mu.Unlock()
+
+	// Find the local scope in the scope chain
+	for _, scope := range frame.ScopeChain {
+		if scope.Type == "local" && scope.Object.ObjectID != "" {
+			return s.send("Runtime.getProperties", map[string]interface{}{
+				"objectId":               scope.Object.ObjectID,
+				"ownProperties":          true,
+				"generatePreview":        true,
+				"accessorPropertiesOnly": false,
+			})
+		}
+	}
+
+	// Fallback: no local scope found (e.g. top-level code) — return empty
+	return json.RawMessage(`{"result":[]}`), nil
 }
 
 func (s *Session) GetCallStack() []CallFrame {
@@ -292,12 +295,29 @@ func (s *Session) Evaluate(expr string) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.send("Debugger.evaluateOnCallFrame", map[string]interface{}{
+	raw, err := s.send("Debugger.evaluateOnCallFrame", map[string]interface{}{
 		"callFrameId":     frame.CallFrameID,
 		"expression":      expr,
 		"generatePreview": true,
 		"returnByValue":   true,
 	})
+	if err != nil {
+		return nil, err
+	}
+	// Unwrap the CDP envelope: {"result":{...},"exceptionDetails":{...}}
+	var envelope struct {
+		Result           json.RawMessage `json:"result"`
+		ExceptionDetails *struct {
+			Text string `json:"text"`
+		} `json:"exceptionDetails"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return raw, nil // return as-is if we can't parse
+	}
+	if envelope.ExceptionDetails != nil {
+		return nil, fmt.Errorf("JS exception: %s", envelope.ExceptionDetails.Text)
+	}
+	return envelope.Result, nil
 }
 
 func (s *Session) GetSource(contextLines int) (string, int, error) {
