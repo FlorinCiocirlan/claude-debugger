@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -77,7 +78,11 @@ func NewSession(chromeWsURL string, proxyPort int) (*Session, error) {
 	// Start proxy server for IntelliJ on proxyPort (skip if 0)
 	if proxyPort > 0 {
 		srv := proxy.NewServer(client, r, f)
-		go http.ListenAndServe(fmt.Sprintf(":%d", proxyPort), http.HandlerFunc(srv.HandleWS))
+		go func() {
+			if err := http.ListenAndServe(fmt.Sprintf(":%d", proxyPort), http.HandlerFunc(srv.HandleWS)); err != nil {
+				log.Printf("IntelliJ proxy server error on :%d: %v", proxyPort, err)
+			}
+		}()
 	}
 
 	return s, nil
@@ -190,7 +195,12 @@ func (s *Session) SetBreakpoint(filePattern string, line int) (string, error) {
 	var resp struct {
 		BreakpointID string `json:"breakpointId"`
 	}
-	json.Unmarshal(result, &resp)
+	if err := json.Unmarshal(result, &resp); err != nil {
+		return "", fmt.Errorf("parse setBreakpoint response: %w", err)
+	}
+	if resp.BreakpointID == "" {
+		return "", fmt.Errorf("Chrome returned empty breakpoint ID for %s:%d", filePattern, line)
+	}
 	s.mu.Lock()
 	s.breakpoints[resp.BreakpointID] = BreakpointInfo{ID: resp.BreakpointID, File: filePattern, Line: line}
 	s.mu.Unlock()
@@ -242,11 +252,30 @@ func (s *Session) GetLocals(depth int) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	result, err := s.send("Debugger.evaluateOnCallFrame", map[string]interface{}{
-		"callFrameId": frame.CallFrameID,
-		"expression":  "JSON.stringify(Object.fromEntries(Object.entries({...this}).slice(0,50)))",
+	// Evaluate scope variables with depth-limited JSON serialization
+	expr := fmt.Sprintf(`(function() {
+		try {
+			var result = {};
+			// 'this' gives access to local scope in evaluateOnCallFrame
+			var d = %d;
+			function serialize(v, depth) {
+				if (depth === 0) return typeof v;
+				if (v === null || v === undefined) return v;
+				if (typeof v !== 'object' && typeof v !== 'function') return v;
+				if (Array.isArray(v)) return v.slice(0, 10).map(function(x) { return serialize(x, depth-1); });
+				var o = {};
+				var keys = Object.keys(v).slice(0, 20);
+				keys.forEach(function(k) { try { o[k] = serialize(v[k], depth-1); } catch(e) { o[k] = '<error>'; } });
+				return o;
+			}
+			return JSON.stringify(serialize(this, d));
+		} catch(e) { return JSON.stringify({error: e.message}); }
+	})()`, depth)
+	return s.send("Debugger.evaluateOnCallFrame", map[string]interface{}{
+		"callFrameId":   frame.CallFrameID,
+		"expression":    expr,
+		"returnByValue": true,
 	})
-	return result, err
 }
 
 func (s *Session) GetCallStack() []CallFrame {
@@ -285,6 +314,21 @@ func (s *Session) GetSource(contextLines int) (string, int, error) {
 	var resp struct {
 		ScriptSource string `json:"scriptSource"`
 	}
-	json.Unmarshal(result, &resp)
-	return resp.ScriptSource, frame.Location.LineNumber, nil
+	if err := json.Unmarshal(result, &resp); err != nil {
+		return "", 0, fmt.Errorf("parse script source: %w", err)
+	}
+	currentLine := frame.Location.LineNumber
+	if contextLines <= 0 || resp.ScriptSource == "" {
+		return resp.ScriptSource, currentLine, nil
+	}
+	lines := strings.Split(resp.ScriptSource, "\n")
+	start := currentLine - contextLines
+	end := currentLine + contextLines + 1
+	if start < 0 {
+		start = 0
+	}
+	if end > len(lines) {
+		end = len(lines)
+	}
+	return strings.Join(lines[start:end], "\n"), currentLine, nil
 }
