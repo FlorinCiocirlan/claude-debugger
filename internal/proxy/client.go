@@ -52,7 +52,7 @@ func (c *Client) readLoop() {
 			c.fanout.Publish(msg)
 			continue
 		}
-		if msg.ID != nil {
+		if msg.IsResponse() {
 			_, origID, replyCh, ok := c.remapper.Resolve(*msg.ID)
 			if ok {
 				msg.ID = IntPtr(origID)
