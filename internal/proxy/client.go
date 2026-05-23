@@ -1,0 +1,65 @@
+package proxy
+
+import (
+	"encoding/json"
+	"sync"
+
+	"github.com/gorilla/websocket"
+)
+
+func IntPtr(i int) *int { return &i }
+
+type Client struct {
+	conn     *websocket.Conn
+	fanout   *Fanout
+	remapper *Remapper
+	writeMu  sync.Mutex
+}
+
+func NewClient(wsURL string, fanout *Fanout, remapper *Remapper) (*Client, error) {
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	c := &Client{conn: conn, fanout: fanout, remapper: remapper}
+	go c.readLoop()
+	return c, nil
+}
+
+func (c *Client) Send(msg Message) error {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.conn.WriteMessage(websocket.TextMessage, data)
+}
+
+func (c *Client) Close() { c.conn.Close() }
+
+func (c *Client) readLoop() {
+	for {
+		_, data, err := c.conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var msg Message
+		if err := json.Unmarshal(data, &msg); err != nil {
+			continue
+		}
+		if msg.IsEvent() {
+			c.fanout.Publish(msg)
+			continue
+		}
+		if msg.ID != nil {
+			_, origID, replyCh, ok := c.remapper.Resolve(*msg.ID)
+			if ok {
+				msg.ID = IntPtr(origID)
+				replyCh <- msg
+			}
+			// If not found in remapper: IntelliJ proxy server handles its own responses
+			// via a separate pending map — see server.go
+		}
+	}
+}
