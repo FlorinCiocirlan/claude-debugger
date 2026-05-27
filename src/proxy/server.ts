@@ -54,7 +54,10 @@ export class ProxyServer {
         upRes.on("end", () => {
           let body = Buffer.concat(chunks).toString("utf8");
           body = body.split(this.opts.chromeHost).join(this.proxyHost);
-          res.writeHead(upRes.statusCode ?? 200, upRes.headers);
+          const headers = { ...upRes.headers };
+          delete headers["content-length"];
+          delete headers["Content-Length"];
+          res.writeHead(upRes.statusCode ?? 200, headers);
           res.end(body);
         });
       },

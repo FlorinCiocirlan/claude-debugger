@@ -43,4 +43,25 @@ describe("ProxyServer HTTP", () => {
     await client.close();
     await mock.close();
   });
+
+  it("rewritten body length matches reported content-length", async () => {
+    const mock = await startMockChrome(() => {});
+    const fanout = new Fanout();
+    const remapper = new Remapper();
+    const client = new Client(fanout, remapper);
+    await client.connect(mock.wsUrl);
+    const server = new ProxyServer({ fanout, remapper, client, chromeHttpBase: mock.httpBase, chromeHost: `localhost:${mock.port}` });
+    const proxyPort = await server.listen(0);
+
+    const res = await fetch(`http://localhost:${proxyPort}/json`);
+    const body = await res.text();
+    const reported = res.headers.get("content-length");
+    if (reported !== null) {
+      // Compare byte length (not character length) for correctness.
+      expect(Number(reported)).toBe(Buffer.byteLength(body, "utf8"));
+    }
+    await server.close();
+    await client.close();
+    await mock.close();
+  });
 });
