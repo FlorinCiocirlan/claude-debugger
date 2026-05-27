@@ -28,3 +28,41 @@ describe("Session lifecycle", () => {
     await mock.close();
   });
 });
+
+describe("Session breakpoints", () => {
+  it("setBreakpoint sends regex-escaped url and remembers the id", async () => {
+    const seen: any[] = [];
+    const mock = await startMockChrome((conn, msg) => {
+      seen.push(msg);
+      if (msg.method === "Debugger.setBreakpointByUrl") {
+        conn.send(JSON.stringify({ id: msg.id, result: { breakpointId: "bp1", locations: [] } }));
+      } else {
+        conn.send(JSON.stringify({ id: msg.id, result: {} }));
+      }
+    });
+    const s = await Session.connect({ chromeHttpBase: mock.httpBase, proxyPort: 0 });
+    const bp = await s.setBreakpoint({ url: "http://x/a.js?q=1", lineNumber: 10 });
+    expect(bp.breakpointId).toBe("bp1");
+    const sent = seen.find((m) => m.method === "Debugger.setBreakpointByUrl");
+    expect((sent.params as any).urlRegex).toBe("http://x/a\\.js\\?q=1");
+    expect(s.listBreakpoints()).toEqual([{ breakpointId: "bp1", url: "http://x/a.js?q=1", lineNumber: 10, columnNumber: undefined, condition: undefined }]);
+    await s.disconnect();
+    await mock.close();
+  });
+
+  it("removeBreakpoint clears the entry", async () => {
+    const mock = await startMockChrome((conn, msg) => {
+      if (msg.method === "Debugger.setBreakpointByUrl") {
+        conn.send(JSON.stringify({ id: msg.id, result: { breakpointId: "bp1", locations: [] } }));
+      } else {
+        conn.send(JSON.stringify({ id: msg.id, result: {} }));
+      }
+    });
+    const s = await Session.connect({ chromeHttpBase: mock.httpBase, proxyPort: 0 });
+    await s.setBreakpoint({ url: "http://x/a.js", lineNumber: 1 });
+    await s.removeBreakpoint("bp1");
+    expect(s.listBreakpoints()).toEqual([]);
+    await s.disconnect();
+    await mock.close();
+  });
+});

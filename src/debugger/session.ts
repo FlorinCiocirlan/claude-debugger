@@ -120,6 +120,32 @@ export class Session {
     });
   }
 
+  // ---- breakpoints ----
+  private breakpoints = new Map<string, { url: string; lineNumber: number; columnNumber?: number; condition?: string }>();
+
+  async setBreakpoint(args: { url: string; lineNumber: number; columnNumber?: number; condition?: string }): Promise<{ breakpointId: string }> {
+    const urlRegex = args.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const res = await this.sendCmd<{ breakpointId: string }>("Debugger.setBreakpointByUrl", {
+      urlRegex,
+      lineNumber: args.lineNumber,
+      columnNumber: args.columnNumber,
+      condition: args.condition,
+    });
+    this.breakpoints.set(res.breakpointId, {
+      url: args.url, lineNumber: args.lineNumber, columnNumber: args.columnNumber, condition: args.condition,
+    });
+    return { breakpointId: res.breakpointId };
+  }
+
+  async removeBreakpoint(breakpointId: string): Promise<void> {
+    await this.sendCmd("Debugger.removeBreakpoint", { breakpointId });
+    this.breakpoints.delete(breakpointId);
+  }
+
+  listBreakpoints(): Array<{ breakpointId: string; url: string; lineNumber: number; columnNumber?: number; condition?: string }> {
+    return [...this.breakpoints.entries()].map(([breakpointId, v]) => ({ breakpointId, ...v }));
+  }
+
   private handleEvent(msg: Message): void {
     switch (msg.method) {
       case "Debugger.paused": {
