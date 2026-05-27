@@ -68,7 +68,7 @@ export class Session {
     const chromeHost = `${chromeUrl.hostname}:${chromeUrl.port}`;
     let proxy: ProxyServer | null = null;
     let listeningPort = 0;
-    if (proxyPort > 0) {
+    if (proxyPort >= 0) {
       proxy = new ProxyServer({ fanout, remapper, client, chromeHttpBase, chromeHost });
       try {
         listeningPort = await proxy.listen(proxyPort);
