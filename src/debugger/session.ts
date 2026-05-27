@@ -1,0 +1,141 @@
+import { Fanout } from "../proxy/fanout.js";
+import { Remapper, ClientType } from "../proxy/remapper.js";
+import { Client } from "../proxy/client.js";
+import { ProxyServer } from "../proxy/server.js";
+import type { Message } from "../proxy/message.js";
+
+export type ConnectOptions = {
+  chromeHttpBase?: string;
+  proxyPort?: number;
+  targetUrlFilter?: string;
+};
+
+export type ScriptParsed = { scriptId: string; url: string };
+export type PausedState = { callFrames: any[]; reason: string; hitBreakpoints?: string[] };
+export type ConnectInfo = { wsUrl: string; title: string; proxyPort: number };
+
+type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void };
+function defer<T>(): Deferred<T> {
+  let resolve!: (v: T) => void, reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+export class CdpError extends Error {
+  constructor(public code: number, message: string) { super(message); }
+}
+export class SessionClosedError extends Error {
+  constructor() { super("session closed"); }
+}
+
+export class Session {
+  readonly fanout: Fanout;
+  readonly remapper: Remapper;
+  readonly client: Client;
+  readonly proxy: ProxyServer | null;
+  readonly info: ConnectInfo;
+  private nextMcpId = 1;
+  private scriptsByUrl = new Map<string, ScriptParsed>();
+  private paused: PausedState | null = null;
+  private pauseWaiters: Deferred<PausedState>[] = [];
+  private closed = false;
+
+  private constructor(args: { fanout: Fanout; remapper: Remapper; client: Client; proxy: ProxyServer | null; info: ConnectInfo }) {
+    this.fanout = args.fanout;
+    this.remapper = args.remapper;
+    this.client = args.client;
+    this.proxy = args.proxy;
+    this.info = args.info;
+    this.fanout.subscribe("mcp", (msg) => this.handleEvent(msg));
+  }
+
+  static async connect(opts: ConnectOptions = {}): Promise<Session> {
+    const chromeHttpBase = opts.chromeHttpBase ?? "http://localhost:9222";
+    const proxyPort = opts.proxyPort ?? 9223;
+
+    const listRes = await fetch(`${chromeHttpBase}/json`);
+    if (!listRes.ok) throw new Error(`Chrome /json returned ${listRes.status}`);
+    const targets = (await listRes.json()) as Array<{ type: string; title: string; url: string; webSocketDebuggerUrl: string }>;
+    const candidate = targets.find((t) => t.type === "page" && (!opts.targetUrlFilter || t.url.includes(opts.targetUrlFilter)));
+    if (!candidate) throw new Error("no Chrome page target available");
+
+    const fanout = new Fanout();
+    const remapper = new Remapper();
+    const client = new Client(fanout, remapper);
+    await client.connect(candidate.webSocketDebuggerUrl);
+
+    const chromeUrl = new URL(chromeHttpBase);
+    const chromeHost = `${chromeUrl.hostname}:${chromeUrl.port}`;
+    let proxy: ProxyServer | null = null;
+    let listeningPort = 0;
+    if (proxyPort > 0) {
+      proxy = new ProxyServer({ fanout, remapper, client, chromeHttpBase, chromeHost });
+      try {
+        listeningPort = await proxy.listen(proxyPort);
+      } catch (err) {
+        await client.close();
+        throw new Error(`proxy could not bind port ${proxyPort}: ${(err as Error).message}`);
+      }
+    }
+
+    const s = new Session({
+      fanout, remapper, client, proxy,
+      info: { wsUrl: candidate.webSocketDebuggerUrl, title: candidate.title, proxyPort: listeningPort },
+    });
+
+    await Promise.all([
+      s.sendCmd("Debugger.enable"),
+      s.sendCmd("Runtime.enable"),
+      s.sendCmd("Page.enable"),
+    ]);
+    return s;
+  }
+
+  async disconnect(): Promise<void> {
+    this.closed = true;
+    this.fanout.unsubscribe("mcp");
+    if (this.proxy) await this.proxy.close();
+    await this.client.close();
+    for (const w of this.pauseWaiters) w.reject(new SessionClosedError());
+    this.pauseWaiters = [];
+  }
+
+  scriptForUrl(url: string): ScriptParsed | undefined { return this.scriptsByUrl.get(url); }
+  isPaused(): PausedState | null { return this.paused; }
+
+  /** Sends a CDP command and resolves with the result envelope. */
+  sendCmd<T = unknown>(method: string, params?: unknown, timeoutMs = 10_000): Promise<T> {
+    if (this.closed) return Promise.reject(new SessionClosedError());
+    const originalId = this.nextMcpId++;
+    const d = defer<Message>();
+    const remapped = this.remapper.register(ClientType.MCP, originalId, (reply) => d.resolve(reply));
+    this.client.send({ id: remapped, method, params });
+
+    const timeout = new Promise<Message>((_, reject) => {
+      setTimeout(() => reject(new Error(`timeout waiting for response to ${method}`)), timeoutMs);
+    });
+    return Promise.race([d.promise, timeout]).then((reply) => {
+      if (reply.error) throw new CdpError(reply.error.code, reply.error.message);
+      return (reply.result ?? {}) as T;
+    });
+  }
+
+  private handleEvent(msg: Message): void {
+    switch (msg.method) {
+      case "Debugger.paused": {
+        this.paused = msg.params as PausedState;
+        const waiters = this.pauseWaiters; this.pauseWaiters = [];
+        for (const w of waiters) w.resolve(this.paused);
+        break;
+      }
+      case "Debugger.resumed":
+        this.paused = null;
+        break;
+      case "Debugger.scriptParsed": {
+        const p = msg.params as ScriptParsed;
+        if (p?.url) this.scriptsByUrl.set(p.url, p);
+        break;
+      }
+    }
+  }
+}
