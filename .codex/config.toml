@@ -1,0 +1,6 @@
+[mcp_servers.debug-mcp]
+args = [
+    "run",
+    "./cmd/debug-mcp",
+]
+command = "go"
