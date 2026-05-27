@@ -66,3 +66,57 @@ describe("Session breakpoints", () => {
     await mock.close();
   });
 });
+
+describe("Session control flow", () => {
+  it("continue sends Debugger.resume and clears paused state", async () => {
+    const mock = await startMockChrome((conn, msg) => {
+      conn.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+    const s = await Session.connect({ chromeHttpBase: mock.httpBase, proxyPort: 0 });
+    mock.emit({ method: "Debugger.paused", params: { callFrames: [], reason: "other" } });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(s.isPaused()).not.toBeNull();
+    await s.continue();
+    mock.emit({ method: "Debugger.resumed" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(s.isPaused()).toBeNull();
+    await s.disconnect();
+    await mock.close();
+  });
+
+  it("waitForPause resolves with the next Debugger.paused event", async () => {
+    const mock = await startMockChrome((conn, msg) => {
+      conn.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+    const s = await Session.connect({ chromeHttpBase: mock.httpBase, proxyPort: 0 });
+    const pending = s.waitForPause(1000);
+    setTimeout(() => mock.emit({ method: "Debugger.paused", params: { callFrames: [], reason: "breakpoint" } }), 20);
+    const state = await pending;
+    expect(state.reason).toBe("breakpoint");
+    await s.disconnect();
+    await mock.close();
+  });
+
+  it("waitForPause resolves immediately if already paused", async () => {
+    const mock = await startMockChrome((conn, msg) => {
+      conn.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+    const s = await Session.connect({ chromeHttpBase: mock.httpBase, proxyPort: 0 });
+    mock.emit({ method: "Debugger.paused", params: { callFrames: [], reason: "step" } });
+    await new Promise((r) => setTimeout(r, 20));
+    const state = await s.waitForPause(1000);
+    expect(state.reason).toBe("step");
+    await s.disconnect();
+    await mock.close();
+  });
+
+  it("waitForPause rejects on timeout", async () => {
+    const mock = await startMockChrome((conn, msg) => {
+      conn.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+    const s = await Session.connect({ chromeHttpBase: mock.httpBase, proxyPort: 0 });
+    await expect(s.waitForPause(50)).rejects.toThrow(/timeout/);
+    await s.disconnect();
+    await mock.close();
+  });
+});

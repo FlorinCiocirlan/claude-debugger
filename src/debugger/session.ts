@@ -120,6 +120,25 @@ export class Session {
     });
   }
 
+  // ---- control flow ----
+  async continue(): Promise<void> { await this.sendCmd("Debugger.resume"); }
+  async stepOver(): Promise<void> { await this.sendCmd("Debugger.stepOver"); }
+  async stepInto(): Promise<void> { await this.sendCmd("Debugger.stepInto"); }
+  async stepOut(): Promise<void>  { await this.sendCmd("Debugger.stepOut"); }
+
+  waitForPause(timeoutMs: number): Promise<PausedState> {
+    if (this.paused) return Promise.resolve(this.paused);
+    const d = defer<PausedState>();
+    this.pauseWaiters.push(d);
+    const timer = setTimeout(() => {
+      const i = this.pauseWaiters.indexOf(d);
+      if (i >= 0) this.pauseWaiters.splice(i, 1);
+      d.reject(new Error("timeout waiting for pause"));
+    }, timeoutMs);
+    d.promise.then(() => clearTimeout(timer), () => clearTimeout(timer));
+    return d.promise;
+  }
+
   // ---- breakpoints ----
   private breakpoints = new Map<string, { url: string; lineNumber: number; columnNumber?: number; condition?: string }>();
 
