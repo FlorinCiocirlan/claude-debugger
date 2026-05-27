@@ -146,5 +146,73 @@ const debugStepOut: ToolEntry = {
 
 const PART_1 = [debugConnect, debugDisconnect, debugSetBreakpoint, debugRemoveBreakpoint, debugListBreakpoints, debugContinue, debugStepOver, debugStepInto, debugStepOut];
 
-// Task 14 will append PART_2 (inspection tools) and update this function.
-export function allTools(): ToolEntry[] { return [...PART_1]; }
+const debugWaitForPause: ToolEntry = {
+  name: "debug_wait_for_pause",
+  definition: {
+    name: "debug_wait_for_pause",
+    description: "Wait until the debugger pauses (breakpoint hit, exception, step complete).",
+    inputSchema: { type: "object", properties: { timeout_ms: { type: "number", default: 30000 } } },
+  },
+  handler: withSession(async (s, a) => {
+    const state = await s.waitForPause(typeof a["timeout_ms"] === "number" ? a["timeout_ms"] : 30_000);
+    return ok(`Paused: reason=${state.reason}, frames=${state.callFrames?.length ?? 0}`);
+  }),
+};
+
+const debugGetCallStack: ToolEntry = {
+  name: "debug_get_call_stack",
+  definition: { name: "debug_get_call_stack", description: "Return the current call stack (paused state required).", inputSchema: { type: "object", properties: {} } },
+  handler: withSession(async (s) => {
+    const frames = s.getCallStack();
+    if (frames.length === 0) return ok("Not paused or empty call stack.");
+    return ok(frames.map((f, i) => `#${i} ${f.functionName} ${f.url}:${f.lineNumber}:${f.columnNumber}`).join("\n"));
+  }),
+};
+
+const debugGetLocals: ToolEntry = {
+  name: "debug_get_locals",
+  definition: {
+    name: "debug_get_locals",
+    description: "Return locals for a paused call frame.",
+    inputSchema: { type: "object", properties: { call_frame_index: { type: "number", default: 0 } } },
+  },
+  handler: withSession(async (s, a) => {
+    const locals = await s.getLocals(typeof a["call_frame_index"] === "number" ? a["call_frame_index"] : 0);
+    if (locals.length === 0) return ok("No locals in scope.");
+    return ok(locals.map((l) => `[${l.scopeType}] ${l.name} = ${JSON.stringify(l.value)}`).join("\n"));
+  }),
+};
+
+const debugEvaluate: ToolEntry = {
+  name: "debug_evaluate",
+  definition: {
+    name: "debug_evaluate",
+    description: "Evaluate a JS expression. If paused and call_frame_index is given, evaluates in that frame.",
+    inputSchema: {
+      type: "object",
+      required: ["expression"],
+      properties: { expression: { type: "string" }, call_frame_index: { type: "number" } },
+    },
+  },
+  handler: withSession(async (s, a) => {
+    const v = await s.evaluate(String(a["expression"]), a["call_frame_index"] !== undefined ? Number(a["call_frame_index"]) : undefined);
+    return ok(typeof v === "string" ? v : JSON.stringify(v));
+  }),
+};
+
+const debugGetSource: ToolEntry = {
+  name: "debug_get_source",
+  definition: {
+    name: "debug_get_source",
+    description: "Get the source of a script by scriptId or url.",
+    inputSchema: { type: "object", properties: { script_id: { type: "string" }, url: { type: "string" } } },
+  },
+  handler: withSession(async (s, a) => {
+    const src = await s.getSource({ scriptId: a["script_id"], url: a["url"] });
+    return ok(src);
+  }),
+};
+
+const PART_2 = [debugWaitForPause, debugGetCallStack, debugGetLocals, debugEvaluate, debugGetSource];
+
+export function allTools(): ToolEntry[] { return [...PART_1, ...PART_2]; }
