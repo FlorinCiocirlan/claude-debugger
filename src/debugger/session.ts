@@ -165,6 +165,58 @@ export class Session {
     return [...this.breakpoints.entries()].map(([breakpointId, v]) => ({ breakpointId, ...v }));
   }
 
+  // ---- inspection ----
+  getCallStack(): Array<{ functionName: string; url: string; lineNumber: number; columnNumber: number }> {
+    if (!this.paused) return [];
+    return (this.paused.callFrames ?? []).map((f: any) => ({
+      functionName: f.functionName ?? "",
+      url: f.url ?? "",
+      lineNumber: f.location?.lineNumber ?? 0,
+      columnNumber: f.location?.columnNumber ?? 0,
+    }));
+  }
+
+  async getLocals(callFrameIndex: number): Promise<Array<{ name: string; value: unknown; scopeType: string }>> {
+    if (!this.paused) throw new Error("not paused");
+    const frame = (this.paused.callFrames ?? [])[callFrameIndex];
+    if (!frame) throw new Error(`no call frame at index ${callFrameIndex}`);
+    const out: Array<{ name: string; value: unknown; scopeType: string }> = [];
+    for (const scope of frame.scopeChain ?? []) {
+      const objectId = scope?.object?.objectId;
+      if (!objectId) continue;
+      const res = await this.sendCmd<{ result: Array<{ name: string; value: unknown }> }>("Runtime.getProperties", {
+        objectId, ownProperties: true, accessorPropertiesOnly: false, generatePreview: true,
+      });
+      for (const p of res.result ?? []) {
+        out.push({ name: p.name, value: p.value, scopeType: scope.type });
+      }
+    }
+    return out;
+  }
+
+  async evaluate(expression: string, callFrameIndex?: number): Promise<unknown> {
+    if (typeof callFrameIndex === "number" && this.paused) {
+      const frame = (this.paused.callFrames ?? [])[callFrameIndex];
+      if (!frame) throw new Error(`no call frame at index ${callFrameIndex}`);
+      const r = await this.sendCmd<{ result: unknown }>("Debugger.evaluateOnCallFrame", {
+        callFrameId: frame.callFrameId, expression, returnByValue: true,
+      });
+      return r.result;
+    }
+    const r = await this.sendCmd<{ result: unknown }>("Runtime.evaluate", {
+      expression, returnByValue: true,
+    });
+    return r.result;
+  }
+
+  async getSource(args: { scriptId?: string; url?: string }): Promise<string> {
+    let scriptId = args.scriptId;
+    if (!scriptId && args.url) scriptId = this.scriptsByUrl.get(args.url)?.scriptId;
+    if (!scriptId) throw new Error(`no scriptId for url ${args.url}`);
+    const r = await this.sendCmd<{ scriptSource: string }>("Debugger.getScriptSource", { scriptId });
+    return r.scriptSource;
+  }
+
   private handleEvent(msg: Message): void {
     switch (msg.method) {
       case "Debugger.paused": {

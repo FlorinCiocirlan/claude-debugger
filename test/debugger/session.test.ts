@@ -120,3 +120,85 @@ describe("Session control flow", () => {
     await mock.close();
   });
 });
+
+describe("Session inspection", () => {
+  it("getCallStack projects callFrames to a minimal shape", async () => {
+    const mock = await startMockChrome((conn, msg) => {
+      conn.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+    const s = await Session.connect({ chromeHttpBase: mock.httpBase, proxyPort: 0 });
+    mock.emit({
+      method: "Debugger.paused",
+      params: { reason: "breakpoint", callFrames: [
+        { functionName: "foo", location: { scriptId: "1", lineNumber: 10, columnNumber: 4 }, url: "http://x/a.js" },
+        { functionName: "bar", location: { scriptId: "1", lineNumber: 20, columnNumber: 2 }, url: "http://x/a.js" },
+      ]},
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(s.getCallStack()).toEqual([
+      { functionName: "foo", url: "http://x/a.js", lineNumber: 10, columnNumber: 4 },
+      { functionName: "bar", url: "http://x/a.js", lineNumber: 20, columnNumber: 2 },
+    ]);
+    await s.disconnect();
+    await mock.close();
+  });
+
+  it("getLocals walks every scope in the chain", async () => {
+    const mock = await startMockChrome((conn, msg) => {
+      if (msg.method === "Runtime.getProperties") {
+        const oid = (msg.params as any).objectId;
+        conn.send(JSON.stringify({ id: msg.id, result: { result: [{ name: `from_${oid}`, value: { type: "number", value: 1 } }] } }));
+      } else {
+        conn.send(JSON.stringify({ id: msg.id, result: {} }));
+      }
+    });
+    const s = await Session.connect({ chromeHttpBase: mock.httpBase, proxyPort: 0 });
+    mock.emit({
+      method: "Debugger.paused",
+      params: { reason: "breakpoint", callFrames: [{
+        scopeChain: [
+          { type: "local", object: { objectId: "scopeA" } },
+          { type: "closure", object: { objectId: "scopeB" } },
+        ],
+      }]},
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const locals = await s.getLocals(0);
+    expect(locals.map((l) => l.name)).toEqual(expect.arrayContaining(["from_scopeA", "from_scopeB"]));
+    await s.disconnect();
+    await mock.close();
+  });
+
+  it("evaluate unwraps the result envelope", async () => {
+    const mock = await startMockChrome((conn, msg) => {
+      if (msg.method === "Runtime.evaluate") {
+        conn.send(JSON.stringify({ id: msg.id, result: { result: { type: "number", value: 42 } } }));
+      } else {
+        conn.send(JSON.stringify({ id: msg.id, result: {} }));
+      }
+    });
+    const s = await Session.connect({ chromeHttpBase: mock.httpBase, proxyPort: 0 });
+    const result = await s.evaluate("1+41");
+    expect(result).toEqual({ type: "number", value: 42 });
+    await s.disconnect();
+    await mock.close();
+  });
+
+  it("getSource accepts url and looks up scriptId", async () => {
+    const mock = await startMockChrome((conn, msg) => {
+      if (msg.method === "Debugger.getScriptSource") {
+        const sid = (msg.params as any).scriptId;
+        conn.send(JSON.stringify({ id: msg.id, result: { scriptSource: `// src of ${sid}` } }));
+      } else {
+        conn.send(JSON.stringify({ id: msg.id, result: {} }));
+      }
+    });
+    const s = await Session.connect({ chromeHttpBase: mock.httpBase, proxyPort: 0 });
+    mock.emit({ method: "Debugger.scriptParsed", params: { scriptId: "99", url: "http://x/a.js" } });
+    await new Promise((r) => setTimeout(r, 20));
+    const src = await s.getSource({ url: "http://x/a.js" });
+    expect(src).toBe("// src of 99");
+    await s.disconnect();
+    await mock.close();
+  });
+});
