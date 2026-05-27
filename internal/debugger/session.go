@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -87,8 +88,20 @@ func NewSession(chromeWsURL string, proxyPort int) (*Session, error) {
 	// Start proxy server for IntelliJ on proxyPort (skip if 0)
 	if proxyPort > 0 {
 		srv := proxy.NewServer(client, r, f)
+		// Enable HTTP /json discovery forwarding so IntelliJ's
+		// "Attach to Node.js/Chrome" can discover the target. Derive Chrome's
+		// HTTP base from the WebSocket URL we connected to.
+		if u, err := url.Parse(chromeWsURL); err == nil && u.Host != "" {
+			httpScheme := "http"
+			if u.Scheme == "wss" {
+				httpScheme = "https"
+			}
+			chromeHTTPBase := httpScheme + "://" + u.Host
+			proxyHostPort := fmt.Sprintf("localhost:%d", proxyPort)
+			srv.SetHTTPProxy(chromeHTTPBase, u.Host, proxyHostPort)
+		}
 		go func() {
-			if err := http.ListenAndServe(fmt.Sprintf(":%d", proxyPort), http.HandlerFunc(srv.HandleWS)); err != nil {
+			if err := http.ListenAndServe(fmt.Sprintf(":%d", proxyPort), srv); err != nil {
 				log.Printf("IntelliJ proxy server error on :%d: %v", proxyPort, err)
 			}
 		}()
