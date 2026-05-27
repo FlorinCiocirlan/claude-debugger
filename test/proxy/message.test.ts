@@ -26,4 +26,12 @@ describe("Message classification", () => {
   it("parseMessage returns null on garbage", () => {
     expect(parseMessage("not json")).toBeNull();
   });
+
+  it("parseMessage rejects non-object JSON values", () => {
+    expect(parseMessage("[]")).toBeNull();
+    expect(parseMessage("[1,2,3]")).toBeNull();
+    expect(parseMessage("null")).toBeNull();
+    expect(parseMessage("42")).toBeNull();
+    expect(parseMessage("\"hi\"")).toBeNull();
+  });
 });

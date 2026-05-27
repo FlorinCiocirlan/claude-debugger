@@ -24,7 +24,7 @@ export function isRequest(m: Message): boolean {
 export function parseMessage(raw: string): Message | null {
   try {
     const obj = JSON.parse(raw);
-    if (typeof obj !== "object" || obj === null) return null;
+    if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return null;
     return obj as Message;
   } catch {
     return null;
