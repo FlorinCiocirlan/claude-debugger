@@ -6,6 +6,11 @@ import { ClientType, type Remapper } from "./remapper.js";
 import type { Fanout } from "./fanout.js";
 import type { Client } from "./client.js";
 
+export type BreakpointMirror = {
+  onSet: (req: Message, reply: Message) => void;
+  onRemove: (req: Message) => void;
+};
+
 export type ProxyOptions = {
   fanout: Fanout;
   remapper: Remapper;
@@ -19,6 +24,7 @@ export class ProxyServer {
   private wss: WebSocketServer | null = null;
   private proxyHost = "";
   private intellijClients = new Set<{ id: string; ws: WebSocket }>();
+  private breakpointMirror: BreakpointMirror | null = null;
 
   constructor(private opts: ProxyOptions) {
     this.opts.client.setUnresolvedHandler((_id, msg) => {
@@ -26,6 +32,10 @@ export class ProxyServer {
         try { c.ws.send(JSON.stringify(msg)); } catch {}
       }
     });
+  }
+
+  setBreakpointMirror(mirror: BreakpointMirror | null): void {
+    this.breakpointMirror = mirror;
   }
 
   listen(port: number): Promise<number> {
@@ -112,8 +122,13 @@ export class ProxyServer {
     if (!msg) return;
     if (isRequest(msg)) {
       const originalId = msg.id!;
+      const mirrorKind = classifyBreakpointRequest(msg.method);
       const remapped = this.opts.remapper.register(ClientType.IntelliJ, originalId, (reply) => {
         try { ws.send(JSON.stringify(reply)); } catch {}
+        if (this.breakpointMirror && !reply.error) {
+          if (mirrorKind === "set") this.breakpointMirror.onSet(msg, reply);
+          else if (mirrorKind === "remove") this.breakpointMirror.onRemove(msg);
+        }
       });
       const forwarded: Message = { ...msg, id: remapped };
       this.opts.client.send(forwarded);
@@ -123,4 +138,10 @@ export class ProxyServer {
       this.opts.client.send(msg);
     }
   }
+}
+
+function classifyBreakpointRequest(method: string | undefined): "set" | "remove" | null {
+  if (method === "Debugger.setBreakpointByUrl" || method === "Debugger.setBreakpoint") return "set";
+  if (method === "Debugger.removeBreakpoint") return "remove";
+  return null;
 }

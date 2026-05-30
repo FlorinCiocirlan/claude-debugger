@@ -18,7 +18,7 @@ describe("integration: MCP + proxy + IntelliJ-like client + mock Chrome", () => 
     });
 
     // MCP connect — proxy_port must be a real port for the IntelliJ-side test below
-    const connect = await handler("debug_connect")({ chrome_http_base: mock.httpBase, proxy_port: 0 });
+    const connect = await handler("debug_connect")({ chrome_http_base: mock.httpBase, use_proxy: true, proxy_port: 0 });
     expect(connect.isError).toBeFalsy();
     const match = (connect.content[0]!.text as string).match(/listening on :(\d+)/);
     expect(match).toBeTruthy();

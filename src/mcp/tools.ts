@@ -32,24 +32,36 @@ const debugConnect: ToolEntry = {
   name: "debug_connect",
   definition: {
     name: "debug_connect",
-    description: "Connect to Chrome's CDP debug port and start the IntelliJ proxy. Call once before any other debug tools.",
+    description: "Attach the MCP to Chrome's CDP debug port. Defaults to a direct connection alongside any already-attached debugger (IntelliJ, DevTools). Set use_proxy=true to also start the IntelliJ proxy on proxy_port (9223 default) — only needed if you want IntelliJ's gutter to show MCP-set breakpoints and debug_list_breakpoints to show IntelliJ's. Call once before any other debug tools.",
     inputSchema: {
       type: "object",
       properties: {
         chrome_http_base: { type: "string", description: "Chrome /json base URL", default: "http://localhost:9222" },
-        proxy_port: { type: "number", description: "Proxy port for IntelliJ", default: 9223 },
+        use_proxy: { type: "boolean", description: "Start the IntelliJ proxy for bi-directional breakpoint mirroring. Default false (direct connection).", default: false },
+        proxy_port: { type: "number", description: "Port the proxy listens on when use_proxy=true. Ignored otherwise.", default: 9223 },
         target_url_filter: { type: "string", description: "Substring match for target.url" },
       },
     },
   },
   handler: (args) => safe(async () => {
     if (session) await session.disconnect();
+    const useProxy = args["use_proxy"] === true;
     session = await Session.connect({
       chromeHttpBase: args["chrome_http_base"],
+      useProxy,
       proxyPort: typeof args["proxy_port"] === "number" ? args["proxy_port"] : 9223,
       targetUrlFilter: args["target_url_filter"],
     });
-    return ok(`Connected to "${session.info.title}" via ${session.info.wsUrl}\nIntelliJ proxy listening on :${session.info.proxyPort}\nPoint IntelliJ's Chrome debug config to port ${session.info.proxyPort}`);
+    const lines = [
+      `Connected to "${session.info.title}" via ${session.info.wsUrl}`,
+    ];
+    if (session.info.useProxy) {
+      lines.push(`IntelliJ proxy listening on :${session.info.proxyPort}`);
+      lines.push(`Point IntelliJ's Chrome debug config to port ${session.info.proxyPort}`);
+    } else {
+      lines.push(`Direct CDP attach — no proxy. IntelliJ can stay attached to Chrome:${new URL(session.info.wsUrl).port} directly. Use use_proxy=true if you want bi-directional breakpoint mirroring.`);
+    }
+    return ok(lines.join("\n"));
   }),
 };
 
@@ -84,15 +96,20 @@ const debugSetBreakpoint: ToolEntry = {
       required: ["url", "line"],
       properties: {
         url: { type: "string" },
-        line: { type: "number" },
+        line: { type: "number", description: "1-based editor line number (as shown in your editor)." },
         column: { type: "number" },
         condition: { type: "string" },
       },
     },
   },
   handler: withSession(async (s, a) => {
-    const r = await s.setBreakpoint({ url: String(a["url"]), lineNumber: Number(a["line"]), columnNumber: a["column"] !== undefined ? Number(a["column"]) : undefined, condition: a["condition"] });
-    return ok(`Set breakpoint ${r.breakpointId} at ${a["url"]}:${a["line"]}`);
+    const r = await s.setBreakpoint({ url: String(a["url"]), lineNumber: Number(a["line"]) - 1, columnNumber: a["column"] !== undefined ? Number(a["column"]) : undefined, condition: a["condition"] });
+    if (r.locations.length === 0) {
+      return ok(`Set breakpoint ${r.breakpointId} at ${a["url"]}:${a["line"]} — WARNING: no locations resolved. urlRegex matched no loaded script and no source-map source contained this path. Use debug_list_scripts or debug_list_sourcemaps to see what Chrome has loaded.`);
+    }
+    const via = r.resolvedVia ? ` (via ${r.resolvedVia})` : "";
+    const locs = r.locations.map((l) => `  ↳ scriptId=${l.scriptId} ${l.scriptUrl ?? "(url unknown)"}:${l.lineNumber}${l.columnNumber !== undefined ? ":" + l.columnNumber : ""}`).join("\n");
+    return ok(`Set breakpoint ${r.breakpointId} at ${a["url"]}:${a["line"]}${via}\nResolved to ${r.locations.length} location(s):\n${locs}`);
   }),
 };
 
@@ -119,7 +136,42 @@ const debugListBreakpoints: ToolEntry = {
   handler: withSession(async (s) => {
     const list = s.listBreakpoints();
     if (list.length === 0) return ok("No breakpoints set.");
-    return ok(list.map((b) => `${b.breakpointId}  ${b.url}:${b.lineNumber}${b.columnNumber !== undefined ? ":" + b.columnNumber : ""}${b.condition ? "  if " + b.condition : ""}`).join("\n"));
+    return ok(list.map((b) => `[${b.source}] ${b.breakpointId}  ${b.url}:${b.lineNumber}${b.columnNumber !== undefined ? ":" + b.columnNumber : ""}${b.condition ? "  if " + b.condition : ""}`).join("\n"));
+  }),
+};
+
+const debugListSourcemaps: ToolEntry = {
+  name: "debug_list_sourcemaps",
+  definition: {
+    name: "debug_list_sourcemaps",
+    description: "List source maps loaded by the debugger. Shows which scripts have parsed source maps and the source paths each map exposes.",
+    inputSchema: { type: "object", properties: { source_contains: { type: "string", description: "Only show maps that have at least one source containing this substring" } } },
+  },
+  handler: withSession(async (s, a) => {
+    const filter = typeof a["source_contains"] === "string" ? a["source_contains"] : null;
+    const maps = s.listSourceMaps().filter((m) => !filter || m.sources.some((src) => src.includes(filter)));
+    if (maps.length === 0) return ok(filter ? `No source maps with a source containing "${filter}".` : "No source maps loaded.");
+    return ok(maps.map((m) => {
+      const matching = filter ? m.sources.filter((src) => src.includes(filter)) : m.sources;
+      const shown = matching.slice(0, 10).join(", ");
+      const more = matching.length > 10 ? ` …(+${matching.length - 10} more)` : "";
+      return `${m.scriptId}  ${m.scriptUrl}\n  sources [${matching.length}/${m.sources.length}]: ${shown}${more}`;
+    }).join("\n"));
+  }),
+};
+
+const debugListScripts: ToolEntry = {
+  name: "debug_list_scripts",
+  definition: {
+    name: "debug_list_scripts",
+    description: "List scripts the debugger has seen (Debugger.scriptParsed events). Useful when a breakpoint fails to resolve — shows what URLs and source maps Chrome has loaded.",
+    inputSchema: { type: "object", properties: { url_contains: { type: "string", description: "Only show scripts whose url includes this substring" } } },
+  },
+  handler: withSession(async (s, a) => {
+    const filter = typeof a["url_contains"] === "string" ? a["url_contains"] : null;
+    const scripts = s.listScripts().filter((sc) => sc.url && (!filter || sc.url.includes(filter)));
+    if (scripts.length === 0) return ok(filter ? `No scripts matching "${filter}".` : "No scripts seen yet.");
+    return ok(scripts.map((sc) => `${sc.scriptId}  ${sc.url}${sc.sourceMapURL ? "  (sourceMap=" + sc.sourceMapURL + ")" : ""}`).join("\n"));
   }),
 };
 
@@ -144,7 +196,7 @@ const debugStepOut: ToolEntry = {
   handler: withSession(async (s) => { await s.stepOut(); return ok("Stepped out."); }),
 };
 
-const PART_1 = [debugConnect, debugDisconnect, debugSetBreakpoint, debugRemoveBreakpoint, debugListBreakpoints, debugContinue, debugStepOver, debugStepInto, debugStepOut];
+const PART_1 = [debugConnect, debugDisconnect, debugSetBreakpoint, debugRemoveBreakpoint, debugListBreakpoints, debugListScripts, debugListSourcemaps, debugContinue, debugStepOver, debugStepInto, debugStepOut];
 
 const debugWaitForPause: ToolEntry = {
   name: "debug_wait_for_pause",

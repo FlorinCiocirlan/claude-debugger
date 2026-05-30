@@ -2,6 +2,13 @@
   "name": "debug-mcp",
   "version": "1.0.0",
   "private": true,
+  "description": "MCP server exposing a Chrome DevTools Protocol debugger for frontend JS/TS, plus the chrome-debugger skill.",
+  "license": "MIT",
+  "author": "Florin Ciocirlan",
+  "repository": { "type": "git", "url": "git+https://github.com/FlorinCiocirlan/claude-debugger.git" },
+  "homepage": "https://github.com/FlorinCiocirlan/claude-debugger#readme",
+  "bugs": { "url": "https://github.com/FlorinCiocirlan/claude-debugger/issues" },
+  "keywords": ["mcp", "chrome", "devtools", "cdp", "debugger", "claude", "claude-code", "breakpoints", "source-maps"],
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts",

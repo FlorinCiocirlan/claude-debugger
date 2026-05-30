@@ -1,0 +1,6 @@
+{
+  "name": "chrome-debugger",
+  "description": "Chrome DevTools Protocol debugger: live runtime evidence for frontend JS/TS debugging via MCP tools and the chrome-debugger skill.",
+  "version": "1.0.0",
+  "author": { "name": "Florin Ciocirlan" }
+}

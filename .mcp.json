@@ -2,8 +2,7 @@
   "mcpServers": {
     "debug-mcp": {
       "command": "npx",
-      "args": ["tsx", "src/index.ts"],
-      "cwd": "/Users/personal/spaces/claude-debugger"
+      "args": ["tsx", "${CLAUDE_PLUGIN_ROOT}/src/index.ts"]
     }
   }
 }

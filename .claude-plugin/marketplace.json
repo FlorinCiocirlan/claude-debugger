@@ -1,0 +1,12 @@
+{
+  "name": "florin-tools",
+  "owner": { "name": "Florin Ciocirlan" },
+  "plugins": [
+    {
+      "name": "chrome-debugger",
+      "source": "./",
+      "description": "Chrome DevTools Protocol debugger MCP server plus the chrome-debugger skill",
+      "version": "1.0.0"
+    }
+  ]
+}

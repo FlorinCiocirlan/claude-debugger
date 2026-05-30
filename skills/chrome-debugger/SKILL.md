@@ -17,8 +17,21 @@ This skill extends `superpowers:systematic-debugging`. It replaces the static pa
 ## Prerequisites
 
 - `debug-mcp` MCP server must be running (check: the `debug_connect` tool is available)
-- Chrome must be launched with `--remote-debugging-port=9222` (IntelliJ does this automatically when you start a JavaScript Debug run configuration)
-- IntelliJ's JS Debug config must point to port 9223 (the proxy)
+- Chrome must be launched with `--remote-debugging-port=9222`. Any of these works:
+  - Start IntelliJ's JavaScript Debug run configuration (it launches Chrome with the flag automatically)
+  - Launch Chrome manually: `/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome --remote-debugging-port=9222`
+
+That's it. IntelliJ (if attached) uses its default direct connection to Chrome:9222 — no port-9223 reconfiguration needed. The MCP attaches alongside as a second CDP client.
+
+### Advanced: bi-directional breakpoint mirroring
+
+By default, MCP-set breakpoints don't appear in IntelliJ's gutter, and `debug_list_breakpoints` doesn't show IntelliJ-set ones. Execution still pauses correctly for both — they share the underlying Chrome target — they just don't share UI state.
+
+If you want the full mirror (e.g., set a breakpoint via MCP and see it highlighted in IntelliJ, or vice-versa), do two things:
+1. Connect with `debug_connect(use_proxy=true)` — starts a CDP proxy on port 9223.
+2. Reconfigure IntelliJ's JS Debug to attach to `localhost:9223` instead of `:9222`.
+
+The proxy intercepts breakpoint commands from both sides and replicates them. Skip unless you specifically need shared breakpoint UI.
 
 ## The Five-Step Protocol
 
@@ -46,12 +59,14 @@ Place 3–7 breakpoints at the component boundaries you identified. Aim for:
 - **Observable failure point**: the first place where the wrong value is visible to the user
 
 ```
-debug_set_breakpoint("user.service.ts", 42)    # API response handler
-debug_set_breakpoint("user.reducer.ts", 18)    # state mutation
-debug_set_breakpoint("Profile.tsx", 91)        # render reads state
+debug_set_breakpoint(url="user.service.ts", line=42)   # API response handler
+debug_set_breakpoint(url="user.reducer.ts", line=18)   # state mutation
+debug_set_breakpoint(url="Profile.tsx", line=91)       # render reads state
 ```
 
-IntelliJ's gutter will show these breakpoints immediately.
+Lines are 1-based editor line numbers — pass the line you see in your editor directly.
+
+With `debug_connect(use_proxy=true)` (mirror mode) IntelliJ's gutter shows these breakpoints immediately. With the default direct connection it won't — execution still pauses correctly either way.
 
 ### Step 3 — Drive the Session
 
@@ -64,7 +79,7 @@ Then drive execution:
 debug_continue()
 debug_wait_for_pause()          # wait for first breakpoint hit
 debug_get_locals()              # capture all local variables
-debug_evaluate("this.userData") # test your specific hypothesis
+debug_evaluate(expression="this.userData") # test your specific hypothesis
 debug_get_call_stack()          # understand call path
 
 # If needed, step through a narrow section:
@@ -129,14 +144,21 @@ Do not guess. Do not fix before completing Phase 2.
 
 **`debug_connect` fails "cannot reach Chrome":**
 - Verify Chrome is running with `--remote-debugging-port=9222`
-- In IntelliJ, start the JavaScript Debug run configuration before invoking the skill
+- In IntelliJ, start the JavaScript Debug run configuration before invoking the skill (or launch Chrome manually with the flag)
+
+**`debug_connect` attached to the wrong target (e.g. the DevTools window):**
+- Pass `target_url_filter="localhost:5801"` (or whatever your app URL contains) to disambiguate.
+
+**Breakpoint shows "no locations resolved":**
+- Run `debug_list_sourcemaps(source_contains=<filename>)` to confirm the source map is loaded. Lazy-loaded chunks won't appear until the user navigates to the page that loads them. The breakpoint is held as *deferred* and rebinds automatically when the chunk loads.
+- Run `debug_list_scripts(url_contains=<filename>)` to confirm Chrome has parsed the script.
 
 **Breakpoint never hits (`debug_wait_for_pause` times out):**
-- The file pattern may not match the browser URL. Use `debug_evaluate` after pausing on a different breakpoint to check `window.location` and script URLs.
-- The user may not have triggered the correct browser action
+- Make sure the user actually triggered the code path (reload, click, etc.).
+- Breakpoint lines are 1-based editor line numbers — pass the line as shown in your editor; the tool converts to CDP's 0-indexed form internally.
 
-**IntelliJ's debug panel goes grey:**
-- The proxy connection dropped. Call `debug_disconnect()` then `debug_connect()` again.
+**Mirror mode (use_proxy=true) — IntelliJ debug panel goes grey:**
+- Proxy connection dropped. Call `debug_disconnect()` then `debug_connect(use_proxy=true)` again, and re-attach IntelliJ.
 
 ## Integration with systematic-debugging
 

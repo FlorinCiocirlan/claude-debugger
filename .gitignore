@@ -1,4 +1,9 @@
-*.exe
+node_modules/
+coverage/
+dist/
+build/
+*.log
+.env
+.env.*
+.DS_Store
 .idea/
-node_modules
-coverage

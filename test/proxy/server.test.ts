@@ -97,6 +97,48 @@ describe("ProxyServer WS", () => {
     await mock.close();
   });
 
+  it("mirrors IntelliJ Debugger.setBreakpointByUrl / removeBreakpoint via the breakpoint mirror hook", async () => {
+    const mock = await startMockChrome((conn, msg) => {
+      if (msg.method === "Debugger.setBreakpointByUrl") {
+        conn.send(JSON.stringify({ id: msg.id, result: { breakpointId: "ij-bp-1", locations: [] } }));
+      } else if (msg.method === "Debugger.removeBreakpoint") {
+        conn.send(JSON.stringify({ id: msg.id, result: {} }));
+      } else {
+        conn.send(JSON.stringify({ id: msg.id, result: {} }));
+      }
+    });
+    const fanout = new Fanout();
+    const remapper = new Remapper();
+    const client = new Client(fanout, remapper);
+    await client.connect(mock.wsUrl);
+
+    const server = new ProxyServer({ fanout, remapper, client, chromeHttpBase: mock.httpBase, chromeHost: `localhost:${mock.port}` });
+    const setCalls: Array<{ req: any; reply: any }> = [];
+    const removeCalls: any[] = [];
+    server.setBreakpointMirror({
+      onSet: (req, reply) => setCalls.push({ req, reply }),
+      onRemove: (req) => removeCalls.push(req),
+    });
+    const proxyPort = await server.listen(0);
+
+    const ij = new WebSocket(`ws://localhost:${proxyPort}/devtools/page/mock`);
+    await new Promise<void>((r) => ij.once("open", () => r()));
+
+    ij.send(JSON.stringify({ id: 1, method: "Debugger.setBreakpointByUrl", params: { urlRegex: "a\\.js", lineNumber: 3 } }));
+    await vi.waitFor(() => expect(setCalls.length).toBe(1));
+    expect(setCalls[0]!.reply.result).toEqual({ breakpointId: "ij-bp-1", locations: [] });
+    expect((setCalls[0]!.req.params as any).urlRegex).toBe("a\\.js");
+
+    ij.send(JSON.stringify({ id: 2, method: "Debugger.removeBreakpoint", params: { breakpointId: "ij-bp-1" } }));
+    await vi.waitFor(() => expect(removeCalls.length).toBe(1));
+    expect((removeCalls[0]!.params as any).breakpointId).toBe("ij-bp-1");
+
+    ij.close();
+    await server.close();
+    await client.close();
+    await mock.close();
+  });
+
   it("broadcasts events to every connected IntelliJ socket", async () => {
     const mock = await startMockChrome(() => {});
     const fanout = new Fanout();

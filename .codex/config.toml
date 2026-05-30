@@ -1,6 +1,6 @@
 [mcp_servers.debug-mcp]
-args = [
-    "run",
-    "./cmd/debug-mcp",
-]
-command = "go"
+command = "npx"
+args = ["tsx", "src/index.ts"]
+# Codex resolves args relative to its launch directory. Run Codex from the repo
+# root, or uncomment `cwd` and point it at your local clone.
+# cwd = "/absolute/path/to/claude-debugger"

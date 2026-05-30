@@ -3,16 +3,29 @@ import { Remapper, ClientType } from "../proxy/remapper.js";
 import { Client } from "../proxy/client.js";
 import { ProxyServer } from "../proxy/server.js";
 import type { Message } from "../proxy/message.js";
+import { parseSourceMap, parseDataUriSourceMap, matchSourceIndex, findGeneratedLocation, getSourceContent, type SourceMap } from "./sourcemap.js";
 
 export type ConnectOptions = {
   chromeHttpBase?: string;
+  /** When true, also start the IntelliJ proxy on `proxyPort` so IntelliJ↔MCP breakpoint mirroring works.
+   *  Default false: MCP connects directly to Chrome's CDP, sharing the target with any already-attached debugger. */
+  useProxy?: boolean;
+  /** Only honored when useProxy is true. Defaults to 9223. Use 0 for an ephemeral port (tests). */
   proxyPort?: number;
   targetUrlFilter?: string;
 };
 
-export type ScriptParsed = { scriptId: string; url: string };
+export type ScriptParsed = { scriptId: string; url: string; sourceMapURL?: string };
 export type PausedState = { callFrames: any[]; reason: string; hitBreakpoints?: string[] };
-export type ConnectInfo = { wsUrl: string; title: string; proxyPort: number };
+export type ConnectInfo = { wsUrl: string; title: string; proxyPort: number; useProxy: boolean };
+export type BreakpointRecord = {
+  url: string;
+  lineNumber: number;
+  columnNumber?: number;
+  condition?: string;
+  source: "mcp" | "intellij";
+};
+export type BreakpointLocation = { scriptId: string; lineNumber: number; columnNumber?: number; scriptUrl?: string };
 
 type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void };
 function defer<T>(): Deferred<T> {
@@ -36,6 +49,9 @@ export class Session {
   readonly info: ConnectInfo;
   private nextMcpId = 1;
   private scriptsByUrl = new Map<string, ScriptParsed>();
+  private sourceMaps = new Map<string, { scriptId: string; scriptUrl: string; map: SourceMap }>();
+  /** by-URL breakpointId → original args. Tried again every time a new source map loads. */
+  private deferredSourceMapBreakpoints = new Map<string, { url: string; lineNumber: number; columnNumber?: number; condition?: string }>();
   private paused: PausedState | null = null;
   private pauseWaiters: Deferred<PausedState>[] = [];
   private closed = false;
@@ -51,6 +67,7 @@ export class Session {
 
   static async connect(opts: ConnectOptions = {}): Promise<Session> {
     const chromeHttpBase = opts.chromeHttpBase ?? "http://localhost:9222";
+    const useProxy = opts.useProxy ?? false;
     const proxyPort = opts.proxyPort ?? 9223;
 
     const listRes = await fetch(`${chromeHttpBase}/json`);
@@ -68,7 +85,7 @@ export class Session {
     const chromeHost = `${chromeUrl.hostname}:${chromeUrl.port}`;
     let proxy: ProxyServer | null = null;
     let listeningPort = 0;
-    if (proxyPort >= 0) {
+    if (useProxy) {
       proxy = new ProxyServer({ fanout, remapper, client, chromeHttpBase, chromeHost });
       try {
         listeningPort = await proxy.listen(proxyPort);
@@ -80,8 +97,14 @@ export class Session {
 
     const s = new Session({
       fanout, remapper, client, proxy,
-      info: { wsUrl: candidate.webSocketDebuggerUrl, title: candidate.title, proxyPort: listeningPort },
+      info: { wsUrl: candidate.webSocketDebuggerUrl, title: candidate.title, proxyPort: listeningPort, useProxy },
     });
+    if (proxy) {
+      proxy.setBreakpointMirror({
+        onSet: (req, reply) => s.recordExternalBreakpointSet(req, reply),
+        onRemove: (req) => s.recordExternalBreakpointRemove(req),
+      });
+    }
 
     await Promise.all([
       s.sendCmd("Debugger.enable"),
@@ -101,7 +124,70 @@ export class Session {
   }
 
   scriptForUrl(url: string): ScriptParsed | undefined { return this.scriptsByUrl.get(url); }
+  listScripts(): ScriptParsed[] { return [...this.scriptsByUrl.values()]; }
+  listSourceMaps(): Array<{ scriptId: string; scriptUrl: string; sources: string[] }> {
+    return [...this.sourceMaps.values()].map((e) => ({ scriptId: e.scriptId, scriptUrl: e.scriptUrl, sources: e.map.sources }));
+  }
   isPaused(): PausedState | null { return this.paused; }
+
+  /** Load (data: URI or HTTP) a source map and index it by scriptId. Safe to call repeatedly. */
+  async loadSourceMap(scriptId: string, scriptUrl: string, sourceMapURL: string): Promise<void> {
+    if (this.sourceMaps.has(scriptId)) return;
+    let map: SourceMap | null = null;
+    if (sourceMapURL.startsWith("data:")) {
+      try { map = parseDataUriSourceMap(sourceMapURL); } catch { map = null; }
+    } else {
+      try {
+        const abs = new URL(sourceMapURL, scriptUrl).toString();
+        const res = await fetch(abs);
+        if (res.ok) map = parseSourceMap(await res.text());
+      } catch { map = null; }
+    }
+    if (!map || !Array.isArray(map.sources) || typeof map.mappings !== "string") return;
+    this.sourceMaps.set(scriptId, { scriptId, scriptUrl, map });
+    await this.retryDeferredBreakpoints();
+  }
+
+  /** For each pending source-map breakpoint, try to resolve against the now-current source maps. */
+  private async retryDeferredBreakpoints(): Promise<void> {
+    if (this.deferredSourceMapBreakpoints.size === 0) return;
+    const entries = [...this.deferredSourceMapBreakpoints.entries()];
+    for (const [oldBreakpointId, args] of entries) {
+      const smHit = this.findSourceMapForSource(args.url);
+      if (!smHit) continue;
+      const gen = findGeneratedLocation(smHit.map, args.url, args.lineNumber);
+      if (!gen) continue;
+      try { await this.sendCmd("Debugger.removeBreakpoint", { breakpointId: oldBreakpointId }); } catch {}
+      try {
+        const byLoc = await this.sendCmd<{ breakpointId: string; actualLocation: { scriptId: string; lineNumber: number; columnNumber: number } }>("Debugger.setBreakpoint", {
+          location: { scriptId: smHit.scriptId, lineNumber: gen.genLine, columnNumber: gen.genCol },
+          condition: args.condition,
+        });
+        const loc: BreakpointLocation = {
+          scriptId: byLoc.actualLocation.scriptId,
+          lineNumber: byLoc.actualLocation.lineNumber,
+          columnNumber: byLoc.actualLocation.columnNumber,
+          scriptUrl: this.scriptUrlForId(byLoc.actualLocation.scriptId) ?? smHit.scriptUrl,
+        };
+        const prev = this.breakpoints.get(oldBreakpointId);
+        this.breakpoints.delete(oldBreakpointId);
+        this.breakpoints.set(byLoc.breakpointId, prev ?? { url: args.url, lineNumber: args.lineNumber, columnNumber: args.columnNumber, condition: args.condition, source: "mcp" });
+        this.deferredSourceMapBreakpoints.delete(oldBreakpointId);
+        this.broadcastBreakpointResolved(byLoc.breakpointId, loc);
+      } catch {
+        // leave deferred for next attempt
+      }
+    }
+  }
+
+  /** Look up the first source map whose sources contain a path matching `requested`. */
+  findSourceMapForSource(requested: string): { scriptId: string; scriptUrl: string; map: SourceMap; sourceIdx: number } | null {
+    for (const entry of this.sourceMaps.values()) {
+      const idx = matchSourceIndex(entry.map.sources, requested);
+      if (idx >= 0) return { ...entry, sourceIdx: idx };
+    }
+    return null;
+  }
 
   /** Sends a CDP command and resolves with the result envelope. */
   sendCmd<T = unknown>(method: string, params?: unknown, timeoutMs = 10_000): Promise<T> {
@@ -111,10 +197,11 @@ export class Session {
     const remapped = this.remapper.register(ClientType.MCP, originalId, (reply) => d.resolve(reply));
     this.client.send({ id: remapped, method, params });
 
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<Message>((_, reject) => {
-      setTimeout(() => reject(new Error(`timeout waiting for response to ${method}`)), timeoutMs);
+      timer = setTimeout(() => reject(new Error(`timeout waiting for response to ${method}`)), timeoutMs);
     });
-    return Promise.race([d.promise, timeout]).then((reply) => {
+    return Promise.race([d.promise, timeout]).finally(() => clearTimeout(timer)).then((reply) => {
       if (reply.error) throw new CdpError(reply.error.code, reply.error.message);
       return (reply.result ?? {}) as T;
     });
@@ -140,29 +227,104 @@ export class Session {
   }
 
   // ---- breakpoints ----
-  private breakpoints = new Map<string, { url: string; lineNumber: number; columnNumber?: number; condition?: string }>();
+  private breakpoints = new Map<string, BreakpointRecord>();
 
-  async setBreakpoint(args: { url: string; lineNumber: number; columnNumber?: number; condition?: string }): Promise<{ breakpointId: string }> {
+  async setBreakpoint(args: { url: string; lineNumber: number; columnNumber?: number; condition?: string }): Promise<{ breakpointId: string; locations: BreakpointLocation[]; resolvedVia?: "url" | "sourcemap" }> {
     const urlRegex = args.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const res = await this.sendCmd<{ breakpointId: string }>("Debugger.setBreakpointByUrl", {
+    const res = await this.sendCmd<{ breakpointId: string; locations?: Array<{ scriptId: string; lineNumber: number; columnNumber?: number }> }>("Debugger.setBreakpointByUrl", {
       urlRegex,
       lineNumber: args.lineNumber,
       columnNumber: args.columnNumber,
       condition: args.condition,
     });
-    this.breakpoints.set(res.breakpointId, {
-      url: args.url, lineNumber: args.lineNumber, columnNumber: args.columnNumber, condition: args.condition,
+    const directLocations = (res.locations ?? []).map((l) => ({
+      scriptId: l.scriptId, lineNumber: l.lineNumber, columnNumber: l.columnNumber,
+      scriptUrl: this.scriptUrlForId(l.scriptId),
+    }));
+
+    if (directLocations.length > 0) {
+      this.breakpoints.set(res.breakpointId, {
+        url: args.url, lineNumber: args.lineNumber, columnNumber: args.columnNumber, condition: args.condition, source: "mcp",
+      });
+      for (const loc of directLocations) this.broadcastBreakpointResolved(res.breakpointId, loc);
+      return { breakpointId: res.breakpointId, locations: directLocations, resolvedVia: "url" };
+    }
+
+    // Fallback: try source-map resolution.
+    const smHit = this.findSourceMapForSource(args.url);
+    if (!smHit) {
+      this.breakpoints.set(res.breakpointId, {
+        url: args.url, lineNumber: args.lineNumber, columnNumber: args.columnNumber, condition: args.condition, source: "mcp",
+      });
+      this.deferredSourceMapBreakpoints.set(res.breakpointId, { url: args.url, lineNumber: args.lineNumber, columnNumber: args.columnNumber, condition: args.condition });
+      return { breakpointId: res.breakpointId, locations: [] };
+    }
+    const gen = findGeneratedLocation(smHit.map, args.url, args.lineNumber);
+    if (!gen) {
+      this.breakpoints.set(res.breakpointId, {
+        url: args.url, lineNumber: args.lineNumber, columnNumber: args.columnNumber, condition: args.condition, source: "mcp",
+      });
+      this.deferredSourceMapBreakpoints.set(res.breakpointId, { url: args.url, lineNumber: args.lineNumber, columnNumber: args.columnNumber, condition: args.condition });
+      return { breakpointId: res.breakpointId, locations: [] };
+    }
+    // Drop the unresolved by-URL breakpoint to avoid leaking it.
+    try { await this.sendCmd("Debugger.removeBreakpoint", { breakpointId: res.breakpointId }); } catch {}
+    const byLoc = await this.sendCmd<{ breakpointId: string; actualLocation: { scriptId: string; lineNumber: number; columnNumber: number } }>("Debugger.setBreakpoint", {
+      location: { scriptId: smHit.scriptId, lineNumber: gen.genLine, columnNumber: gen.genCol },
+      condition: args.condition,
     });
-    return { breakpointId: res.breakpointId };
+    const loc: BreakpointLocation = {
+      scriptId: byLoc.actualLocation.scriptId,
+      lineNumber: byLoc.actualLocation.lineNumber,
+      columnNumber: byLoc.actualLocation.columnNumber,
+      scriptUrl: this.scriptUrlForId(byLoc.actualLocation.scriptId) ?? smHit.scriptUrl,
+    };
+    this.breakpoints.set(byLoc.breakpointId, {
+      url: args.url, lineNumber: args.lineNumber, columnNumber: args.columnNumber, condition: args.condition, source: "mcp",
+    });
+    this.broadcastBreakpointResolved(byLoc.breakpointId, loc);
+    return { breakpointId: byLoc.breakpointId, locations: [loc], resolvedVia: "sourcemap" };
   }
 
   async removeBreakpoint(breakpointId: string): Promise<void> {
     await this.sendCmd("Debugger.removeBreakpoint", { breakpointId });
     this.breakpoints.delete(breakpointId);
+    this.deferredSourceMapBreakpoints.delete(breakpointId);
   }
 
-  listBreakpoints(): Array<{ breakpointId: string; url: string; lineNumber: number; columnNumber?: number; condition?: string }> {
+  listBreakpoints(): Array<{ breakpointId: string } & BreakpointRecord> {
     return [...this.breakpoints.entries()].map(([breakpointId, v]) => ({ breakpointId, ...v }));
+  }
+
+  /** Called by the proxy when IntelliJ sets a breakpoint via setBreakpointByUrl or setBreakpoint. */
+  recordExternalBreakpointSet(req: Message, reply: Message): void {
+    const result = (reply.result ?? {}) as { breakpointId?: string };
+    if (!result.breakpointId) return;
+    const p = (req.params ?? {}) as Record<string, any>;
+    const url = typeof p.url === "string" ? p.url : (typeof p.urlRegex === "string" ? p.urlRegex : (p.location?.scriptId ?? ""));
+    const lineNumber = typeof p.lineNumber === "number" ? p.lineNumber : (p.location?.lineNumber ?? 0);
+    const columnNumber = typeof p.columnNumber === "number" ? p.columnNumber : p.location?.columnNumber;
+    const condition = typeof p.condition === "string" ? p.condition : undefined;
+    this.breakpoints.set(result.breakpointId, { url, lineNumber, columnNumber, condition, source: "intellij" });
+  }
+
+  /** Called by the proxy when IntelliJ removes a breakpoint. */
+  recordExternalBreakpointRemove(req: Message): void {
+    const id = (req.params as { breakpointId?: string } | undefined)?.breakpointId;
+    if (id) this.breakpoints.delete(id);
+  }
+
+  private scriptUrlForId(scriptId: string): string | undefined {
+    for (const s of this.scriptsByUrl.values()) if (s.scriptId === scriptId) return s.url;
+    return undefined;
+  }
+
+  private broadcastBreakpointResolved(breakpointId: string, location: BreakpointLocation): void {
+    const evt: Message = {
+      method: "Debugger.breakpointResolved",
+      params: { breakpointId, location: { scriptId: location.scriptId, lineNumber: location.lineNumber, columnNumber: location.columnNumber ?? 0 } },
+    };
+    this.fanout.publish(evt);
   }
 
   // ---- inspection ----
@@ -204,7 +366,7 @@ export class Session {
       return r.result;
     }
     const r = await this.sendCmd<{ result: unknown }>("Runtime.evaluate", {
-      expression, returnByValue: true,
+      expression, returnByValue: true, awaitPromise: this.paused == null,
     });
     return r.result;
   }
@@ -212,9 +374,18 @@ export class Session {
   async getSource(args: { scriptId?: string; url?: string }): Promise<string> {
     let scriptId = args.scriptId;
     if (!scriptId && args.url) scriptId = this.scriptsByUrl.get(args.url)?.scriptId;
-    if (!scriptId) throw new Error(`no scriptId for url ${args.url}`);
-    const r = await this.sendCmd<{ scriptSource: string }>("Debugger.getScriptSource", { scriptId });
-    return r.scriptSource;
+    if (scriptId) {
+      const r = await this.sendCmd<{ scriptSource: string }>("Debugger.getScriptSource", { scriptId });
+      return r.scriptSource;
+    }
+    // Fallback: try source maps' sourcesContent.
+    if (args.url) {
+      for (const entry of this.sourceMaps.values()) {
+        const content = getSourceContent(entry.map, args.url);
+        if (content != null) return content;
+      }
+    }
+    throw new Error(`no scriptId for url ${args.url} (and no source-map sourcesContent match)`);
   }
 
   private handleEvent(msg: Message): void {
@@ -230,7 +401,10 @@ export class Session {
         break;
       case "Debugger.scriptParsed": {
         const p = msg.params as ScriptParsed;
-        if (p?.url) this.scriptsByUrl.set(p.url, p);
+        if (p?.url) this.scriptsByUrl.set(p.url, { scriptId: p.scriptId, url: p.url, sourceMapURL: p.sourceMapURL });
+        if (p?.sourceMapURL && p?.scriptId && p?.url) {
+          this.loadSourceMap(p.scriptId, p.url, p.sourceMapURL).catch(() => {});
+        }
         break;
       }
     }
