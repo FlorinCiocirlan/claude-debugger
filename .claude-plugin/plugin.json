@@ -1,6 +1,15 @@
 {
-  "name": "chrome-debugger",
+  "name": "claude-debugger",
   "description": "Chrome DevTools Protocol debugger: live runtime evidence for frontend JS/TS debugging via MCP tools and the chrome-debugger skill.",
   "version": "1.0.0",
-  "author": { "name": "Florin Ciocirlan" }
+  "author": {
+    "name": "Florin Ciocirlan",
+    "url": "https://github.com/FlorinCiocirlan"
+  },
+  "mcpServers": {
+    "debug-mcp": {
+      "command": "npx",
+      "args": ["tsx", "${CLAUDE_PLUGIN_ROOT}/src/index.ts"]
+    }
+  }
 }

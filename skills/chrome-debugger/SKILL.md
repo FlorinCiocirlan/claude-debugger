@@ -1,103 +1,140 @@
 ---
 name: chrome-debugger
-description: Use when debugging frontend JavaScript or TypeScript bugs in Chrome and a debug session is available. Extends systematic-debugging Phase 1 with live runtime evidence. Trigger when the user reports a bug in a browser app and Chrome is running with --remote-debugging-port.
+description: Use when debugging frontend JavaScript or TypeScript bugs in Chrome and a debug session is available. Extends systematic-debugging Phase 1 with live runtime evidence. Trigger when the user reports a bug in a browser app. Auto-discovers Chrome remote debugging port across IntelliJ, VSCode, and Cursor.
+author: FlorinCiocirlan
+version: 1.0.0
+tags: [debugging, chrome, javascript, typescript, devtools, breakpoints, frontend]
+requires: [debug-mcp]
 ---
 
-# Chrome Debugger Skill
+# How to Debug a Frontend Bug with Chrome DevTools
 
-## When to Use
-
-Use this skill when:
-- Debugging a frontend JavaScript or TypeScript bug
-- Chrome is running with `--remote-debugging-port=9222` (IntelliJ's JS debug config)
-- You want runtime evidence instead of guessing from static analysis
-
-This skill extends `superpowers:systematic-debugging`. It replaces the static parts of Phase 1 (Read Error Messages, Gather Evidence) with live runtime observation. The four-phase structure of systematic-debugging still applies — this skill generates the Phase 1 evidence map.
+This skill drives a live Chrome debug session to locate bugs through runtime evidence rather than static analysis.
 
 ## Prerequisites
 
-- `debug-mcp` MCP server must be running (check: the `debug_connect` tool is available)
-- Chrome must be launched with `--remote-debugging-port=9222`. Any of these works:
-  - Start IntelliJ's JavaScript Debug run configuration (it launches Chrome with the flag automatically)
-  - Launch Chrome manually: `/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome --remote-debugging-port=9222`
+- Chrome running with `--remote-debugging-port` (via your IDE or manually)
+- `debug-mcp` MCP server installed and connected
 
-That's it. IntelliJ (if attached) uses its default direct connection to Chrome:9222 — no port-9223 reconfiguration needed. The MCP attaches alongside as a second CDP client.
+### Install debug-mcp
 
-### Advanced: bi-directional breakpoint mirroring
+```bash
+claude plugin install FlorinCiocirlan/claude-debugger
+```
 
-By default, MCP-set breakpoints don't appear in IntelliJ's gutter, and `debug_list_breakpoints` doesn't show IntelliJ-set ones. Execution still pauses correctly for both — they share the underlying Chrome target — they just don't share UI state.
+After installing, verify the `debug_connect` tool is listed in your available tools.
 
-If you want the full mirror (e.g., set a breakpoint via MCP and see it highlighted in IntelliJ, or vice-versa), do two things:
-1. Connect with `debug_connect(use_proxy=true)` — starts a CDP proxy on port 9223.
-2. Reconfigure IntelliJ's JS Debug to attach to `localhost:9223` instead of `:9222`.
+If you prefer to configure it manually, add to your `.mcp.json`:
 
-The proxy intercepts breakpoint commands from both sides and replicates them. Skip unless you specifically need shared breakpoint UI.
+```json
+{
+  "mcpServers": {
+    "debug-mcp": {
+      "command": "npx",
+      "args": ["tsx", "${CLAUDE_PLUGIN_ROOT}/src/index.ts"]
+    }
+  }
+}
+```
 
-## The Five-Step Protocol
+## Steps
 
-### Step 1 — Source Analysis (before connecting)
+### 1. Get the app URL
 
-Read the relevant source files using your `Read` tool. Identify:
-- The full data flow path: where does the suspect data enter the system?
-- Component boundaries: API call sites, state mutation points, event handlers, render triggers
-- The exact data structure that is wrong and where it should be correct
+Ask the user:
 
-Form an explicit written hypothesis before touching the debugger:
+> "What's your app URL? (e.g. `localhost:4200`)"
+
+Store the answer as `APP_URL`.
+
+### 2. Discover the Chrome debug port
+
+Try the fixed ports first:
+
+```bash
+curl -s http://localhost:9222/json/version
+curl -s http://localhost:9223/json/version
+```
+
+If neither responds, read the dynamic port IntelliJ writes to disk:
+
+**macOS:**
+```bash
+find ~/Library/Caches/JetBrains/IntelliJIdea*/JavaScriptDebugger \
+  -name "DevToolsActivePort" -print0 \
+  | xargs -0 ls -t 2>/dev/null | head -1 | xargs cat
+```
+
+**Linux:**
+```bash
+find ~/.cache/JetBrains/IntelliJIdea*/JavaScriptDebugger \
+  -name "DevToolsActivePort" -print0 \
+  | xargs -0 ls -t 2>/dev/null | head -1 | xargs cat
+```
+
+**Windows (PowerShell):**
+```powershell
+Get-ChildItem "$env:APPDATA\JetBrains\IntelliJIdea*\JavaScriptDebugger\DevToolsActivePort" |
+  Sort-Object LastWriteTime -Desc | Select-Object -First 1 | Get-Content
+```
+
+If no port is found, tell the user:
+> "Chrome debug port not found. Start your IDE's debug configuration or launch Chrome manually with `--remote-debugging-port=9222`."
+
+### 3. Read source and form a hypothesis
+
+Before connecting, read the relevant source files. Trace:
+- Where the suspect data enters the system
+- Each function that transforms it
+- Where the wrong value first appears to the user
+
+Write an explicit hypothesis before placing any breakpoints:
 > "Data corruption likely occurs between X and Y because Z"
 
-Do not connect to Chrome until you have this hypothesis. Breakpoints placed without intent are noise.
-
-### Step 2 — Connect and Place Strategic Breakpoints
+### 4. Connect and place breakpoints
 
 ```
-debug_connect()
+debug_connect(chrome_http_base="http://localhost:<PORT>", target_url_filter="<APP_URL>")
 ```
 
-Place 3–7 breakpoints at the component boundaries you identified. Aim for:
-- **Entry point**: where the data first enters the flow (e.g., the API response handler)
-- **Each transformation**: every function that mutates or derives the suspect value
-- **Observable failure point**: the first place where the wrong value is visible to the user
+Place 3–7 breakpoints at component boundaries:
 
 ```
-debug_set_breakpoint(url="user.service.ts", line=42)   # API response handler
-debug_set_breakpoint(url="user.reducer.ts", line=18)   # state mutation
-debug_set_breakpoint(url="Profile.tsx", line=91)       # render reads state
+debug_set_breakpoint(url="user.service.ts", line=42)   # entry: API response handler
+debug_set_breakpoint(url="user.reducer.ts", line=18)   # transform: state mutation
+debug_set_breakpoint(url="profile.component.ts", line=91) # failure: render reads state
 ```
 
-Lines are 1-based editor line numbers — pass the line you see in your editor directly.
+Lines are 1-based editor line numbers.
 
-With `debug_connect(use_proxy=true)` (mirror mode) IntelliJ's gutter shows these breakpoints immediately. With the default direct connection it won't — execution still pauses correctly either way.
+### 5. Drive the session
 
-### Step 3 — Drive the Session
+Tell the user what action to take to trigger the bug:
+> "Please click Checkout in your browser."
 
-Tell the user what browser action to take to trigger the bug path. Example:
-> "Please click the Submit button on the profile form in your browser."
-
-Then drive execution:
+Then step through the execution:
 
 ```
 debug_continue()
-debug_wait_for_pause()          # wait for first breakpoint hit
-debug_get_locals()              # capture all local variables
-debug_evaluate(expression="this.userData") # test your specific hypothesis
-debug_get_call_stack()          # understand call path
-
-# If needed, step through a narrow section:
-debug_step_over()
+debug_wait_for_pause()
 debug_get_locals()
+debug_evaluate(expression="<your hypothesis expression>")
+debug_get_call_stack()
+
+# step through a narrow section if needed:
 debug_step_over()
 debug_get_locals()
 
 debug_continue()
-debug_wait_for_pause()          # next breakpoint
-# ... repeat for each breakpoint
+debug_wait_for_pause()
+# repeat for each breakpoint
 ```
 
-**At each pause: capture the key values. Do not skip pauses.** The evidence map is built from what you observe at each stop.
+Capture values at every pause. Do not skip pauses.
 
-### Step 4 — Build the Evidence Map
+### 6. Build the evidence map
 
-After visiting all breakpoints, produce a structured report:
+After all breakpoints are visited, produce:
 
 ```
 === Live Runtime Evidence ===
@@ -108,67 +145,54 @@ Breakpoint 1: user.service.ts:42 (API response handler)
 
 Breakpoint 2: user.reducer.ts:18 (state mutation)
   action.payload.role: undefined       ← corruption confirmed here
-  current state.user.role: "admin"     ← state was correct before this action
+  current state.user.role: "admin"     ← state correct before this action
 
-Breakpoint 3: Profile.tsx:91 (render)
+Breakpoint 3: profile.component.ts:91 (render)
   props.user.role: undefined           ← visible failure confirmed
 
 ROOT CAUSE LOCATION: user.service.ts → DTO mapping (role field not mapped)
 HYPOTHESIS CONFIRMED: API returns role but DTO class doesn't include it
 ```
 
-Mark each observation as ✓ (expected) or ✗ (unexpected). The first ✗ is where you look for the fix.
+Mark each value ✓ (expected) or ✗ (unexpected). The first ✗ is the fix target.
 
-### Step 5 — Hand Off
+### 7. Disconnect
 
-Call `debug_disconnect()` and continue with systematic-debugging Phase 2 (Pattern Analysis).
+```
+debug_disconnect()
+```
 
-The evidence map IS your Phase 1 output. You now know:
-- Exactly which component introduced the corruption
-- The exact variable values at each boundary
-- Which layer to focus on in Phase 2
+## Variations
 
-Do not guess. Do not fix before completing Phase 2.
+### Mirror breakpoints into IntelliJ's gutter
 
-## Common Mistakes
+By default, MCP-set breakpoints don't appear in IntelliJ's gutter. If you want full two-way sync:
 
-| Mistake | Correction |
-|---------|-----------|
-| Setting breakpoints before reading source | Always read source first — breakpoints placed without a hypothesis are noise |
-| Placing too many breakpoints (>7) | Focus on boundaries, not every line |
-| Skipping `debug_get_locals()` at a pause | You need values at every stop to build the evidence map |
-| Calling `debug_evaluate` with vague expressions | Evaluate specific expressions that test your hypothesis |
-| Claiming root cause before visiting all breakpoints | Complete the full session — early pauses may be misleading |
+1. Connect with the proxy flag:
+   ```
+   debug_connect(chrome_http_base="http://localhost:<PORT>", target_url_filter="<APP_URL>", use_proxy=true)
+   ```
+2. In IntelliJ's JS Debug configuration, change the attach port from `:9222` to `:9223`.
+
+Execution pauses correctly either way — this only affects gutter visibility.
 
 ## Troubleshooting
 
-**`debug_connect` fails "cannot reach Chrome":**
-- Verify Chrome is running with `--remote-debugging-port=9222`
-- In IntelliJ, start the JavaScript Debug run configuration before invoking the skill (or launch Chrome manually with the flag)
+**`debug_connect` fails with "cannot reach Chrome":**
+Verify Chrome is running with `--remote-debugging-port=9222`. In IntelliJ, start the JavaScript Debug configuration before invoking this skill.
 
-**`debug_connect` attached to the wrong target (e.g. the DevTools window):**
-- Pass `target_url_filter="localhost:5801"` (or whatever your app URL contains) to disambiguate.
+**Connected to wrong target (e.g. the DevTools window):**
+Pass `target_url_filter="<APP_URL>"` to disambiguate.
 
 **Breakpoint shows "no locations resolved":**
-- Run `debug_list_sourcemaps(source_contains=<filename>)` to confirm the source map is loaded. Lazy-loaded chunks won't appear until the user navigates to the page that loads them. The breakpoint is held as *deferred* and rebinds automatically when the chunk loads.
-- Run `debug_list_scripts(url_contains=<filename>)` to confirm Chrome has parsed the script.
+```
+debug_list_sourcemaps(source_contains="<filename>")
+debug_list_scripts(url_contains="<filename>")
+```
+Lazy-loaded chunks won't appear until the user navigates to the page that loads them. The breakpoint is held as deferred and rebinds automatically.
 
-**Breakpoint never hits (`debug_wait_for_pause` times out):**
-- Make sure the user actually triggered the code path (reload, click, etc.).
-- Breakpoint lines are 1-based editor line numbers — pass the line as shown in your editor; the tool converts to CDP's 0-indexed form internally.
+**`debug_wait_for_pause` times out:**
+Confirm the user triggered the code path. Check that line numbers match your editor (1-based).
 
-**Mirror mode (use_proxy=true) — IntelliJ debug panel goes grey:**
-- Proxy connection dropped. Call `debug_disconnect()` then `debug_connect(use_proxy=true)` again, and re-attach IntelliJ.
-
-## Integration with systematic-debugging
-
-This skill replaces Phase 1 steps 1–4 of systematic-debugging when a live Chrome session is available:
-
-| systematic-debugging Phase 1 | This skill |
-|------------------------------|-----------|
-| Read Error Messages | Step 1: Source Analysis |
-| Reproduce Consistently | Step 3: user triggers the action |
-| Gather Evidence in Multi-Component Systems | Steps 3–4: breakpoints at each boundary |
-| Trace Data Flow | Step 4: Evidence Map |
-
-After this skill completes, continue at systematic-debugging Phase 2 with runtime-confirmed evidence.
+**Mirror mode — IntelliJ debug panel goes grey:**
+Proxy dropped. Call `debug_disconnect()`, then `debug_connect(use_proxy=true)`, then re-attach IntelliJ.

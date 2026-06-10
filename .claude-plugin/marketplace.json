@@ -1,12 +1,17 @@
 {
-  "name": "florin-tools",
-  "owner": { "name": "Florin Ciocirlan" },
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "claude-debugger",
+  "description": "Live Chrome DevTools debugger for frontend JS/TS bugs. Auto-discovers debug port across IDEs.",
+  "owner": {
+    "name": "Florin Ciocirlan",
+    "url": "https://github.com/FlorinCiocirlan"
+  },
   "plugins": [
     {
-      "name": "chrome-debugger",
+      "name": "claude-debugger",
+      "description": "Debug frontend bugs with live breakpoints. Runtime evidence over static guessing.",
       "source": "./",
-      "description": "Chrome DevTools Protocol debugger MCP server plus the chrome-debugger skill",
-      "version": "1.0.0"
+      "category": "debugging"
     }
   ]
 }
